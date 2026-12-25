@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lift Log</title>
+<meta name="theme-color" content="#101214">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<style>
+:root{--bg:#101214;--card:#1b1e22;--line:#2d3238;--text:#f2f4f5;--dim:#9aa3ad;--acc:#c6f24e;--bad:#ff7a70;color-scheme:dark}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:calc(12px + env(safe-area-inset-top)) 14px calc(96px + env(safe-area-inset-bottom))}
+h1{font-size:26px;margin:8px 0 14px}h2{font-size:18px;margin:0 0 6px}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center}.row>.grow{flex:1;min-width:0}
+.dim{color:var(--dim);font-size:14px}
+button,input,select{font:inherit;color:var(--text);background:var(--line);border:0;border-radius:10px;min-height:44px;padding:8px 12px}
+input,select{width:100%;background:var(--bg);border:1px solid var(--line)}
+input[type=checkbox]{width:24px;min-height:24px;accent-color:var(--acc)}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.35}
+.pri{background:var(--acc);color:#111}.bad{color:var(--bad)}.wide{width:100%;margin-top:8px}
+label{display:block;font-size:12px;color:var(--dim);flex:1;min-width:0}
+label input,label select{margin-top:2px}
+.setrow{display:grid;grid-template-columns:24px 1fr 1fr 64px;gap:8px;align-items:end;margin-top:8px}
+.setrow.timed{grid-template-columns:24px 1fr 64px 64px}
+.setrow>b{align-self:center}
+.done{background:var(--acc);color:#111}
+.big{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;border-radius:0;font-size:13px;color:var(--dim);min-height:58px;padding:4px}
+nav button.on{color:var(--acc)}
+svg{width:100%;height:120px}
+</style>
+</head>
+<body>
+<main id="app">Loading…</main>
+<nav id="nav"></nav>
+<script src="sw.js"></script>
+<script>
+'use strict';
+let S, tab = 'workouts', draft = null, exDraft = null, filter = '', reg = null, installEvt = null, installed = false, showHelp = false, busy = false;
+const $ = q => document.querySelector(q);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const unit = () => S.settings.unit === 'kg' ? 'kg' : 'lb';
+const toShow = kg => Math.round((unit() === 'lb' ? kg * LB : kg) * 10) / 10;
+const toKg = v => { const n = Math.max(0, parseFloat(v) || 0); return unit() === 'lb' ? n / LB : n; };
+const num = v => Math.max(0, parseInt(v, 10) || 0);
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const field = (label, attrs, value) => `<label>${label}<input ${attrs} value="${esc(value)}"></label>`;
+const numField = (label, attrs, value) => field(label, 'type="number" inputmode="decimal" min="0" step="any" ' + attrs, value);
+
+async function commit(fn, redraw = true) {
+  S = await mutate(fn);
+  if (redraw) render();
+  syncLockScreen();
+}
+function syncLockScreen() {
+  showWorkoutNotification(reg, S).catch(console.warn);
+  updateMedia();
+}
+async function refresh() { S = await mutate(); render(); updateMedia(); }
+
+/* ---------- install ---------- */
+// Android/desktop Chrome can open the real install dialog. iPhone has no API for it, so show the steps.
+function installButton() {
+  if (installed || standalone()) return '';
+  return `<button class="wide pri" data-act="install">⬇ Install app</button>
+    ${showHelp ? `<p class="dim">${isIOS ? 'In Safari, tap the Share button (it may be inside the ••• menu), then Add to Home Screen.'
+      : 'Open the browser’s ⋮ menu, then tap Install app or Add to Home screen. If you don’t see either, open this page in Chrome over HTTPS.'}</p>` : ''}`;
+}
+function drawInstall() {   // redraws only the button, so typing is never interrupted
+  document.querySelectorAll('.install').forEach(el => { el.innerHTML = installButton(); });
+}
+
+/* ---------- views ---------- */
+function render() {
+  const tabs = { workouts: S.active ? 'Workout ●' : 'Workouts', exercises: 'Exercises', weight: 'Body weight', history: 'History', settings: 'Settings' };
+  $('#nav').innerHTML = Object.entries(tabs).map(([k, v]) =>
+    `<button data-act="tab" data-id="${k}" class="${k === tab ? 'on' : ''}">${v}</button>`).join('');
+  const views = { workouts: () => draft ? editorView() : S.active ? sessionView() : workoutsView(),
+    exercises: exercisesView, weight: weightView, history: historyView, settings: settingsView };
+  $('#app').innerHTML = views[tab]();
+  tick();
+}
+
+function workoutsView() {
+  return `<h1>Workouts</h1>
+  <div class="install" style="margin-bottom:12px">${installButton()}</div>
+  ${S.workouts.map(w => `<div class="card"><h2>${esc(w.name)}</h2>
+    <div class="dim">${w.items.map(i => esc(S.exercises.find(e => e.id === i.exId)?.name)).join(' · ')}</div>
+    <div class="row" style="margin-top:10px">
+      <button class="pri grow" data-act="start" data-id="${esc(w.id)}">Start</button>
+      <button data-act="editW" data-id="${esc(w.id)}">Edit</button>
+      <button class="bad" data-act="delW" data-id="${esc(w.id)}">Delete</button>
+    </div></div>`).join('') || '<p class="dim">No workouts yet.</p>'}
+  <button class="wide pri" data-act="newW">+ Create workout</button>`;
+}
+
+const exOptions = () => [...S.exercises].sort((a, b) => a.name.localeCompare(b.name))
+  .map(e => `<option value="${esc(e.id)}">${esc(e.name)}</option>`).join('');
+
+function editorView() {
+  return `<h1>${draft.id ? 'Edit' : 'New'} workout</h1>
+  <div class="card">${field('Workout name', 'data-draft="name" maxlength="60"', draft.name)}</div>
+  ${draft.items.map((it, i) => {
+    const e = S.exercises.find(x => x.id === it.exId);
+    const f = (label, key, val) => numField(label, `data-draft="${key}" data-i="${i}"`, val);
+    return `<div class="card"><div class="row"><h2 class="grow">${esc(e.name)}</h2>
+      <button data-act="up" data-i="${i}" ${i ? '' : 'disabled'} aria-label="Move up">↑</button>
+      <button class="bad" data-act="rmItem" data-i="${i}" aria-label="Remove">✕</button></div>
+      <div class="row">${f('Sets', 'sets', it.sets)}
+      ${e.type === 'time' ? f('Seconds', 'secs', it.secs) : f('Reps', 'reps', it.reps) + f('Weight ' + unit(), 'kg', toShow(it.kg))}
+      ${f('Rest (s)', 'rest', it.rest)}</div></div>`;
+  }).join('')}
+  <div class="card"><div class="row"><select id="pick" aria-label="Exercise">${exOptions()}</select>
+    <button data-act="addItem">Add</button></div>
+    <button class="wide" data-act="newExInline">+ Create a new exercise</button></div>
+  <div class="row"><button class="grow pri" data-act="saveW">Save workout</button><button data-act="cancelW">Cancel</button></div>`;
+}
+
+function sessionView() {
+  const a = S.active, item = a.items[a.idx], timed = item.type === 'time';
+  const canAsk = typeof Notification !== 'undefined' && Notification.permission !== 'granted';
+  return `<div class="row"><div class="grow"><h1 style="margin-bottom:0">${esc(a.name)}</h1>
+    <div class="dim">Exercise ${a.idx + 1} of ${a.items.length}</div></div><div class="big" id="elapsed"></div></div>
+  ${canAsk ? '<button class="wide" data-act="notify">🔔 Turn on lock screen notifications</button>' : ''}
+  <div class="card" style="margin-top:12px"><h2>${esc(item.name)}</h2>
+  ${item.sets.map((x, j) => `<div class="setrow ${timed ? 'timed' : ''}"><b>${j + 1}</b>
+    ${timed ? numField('Seconds', `data-set="secs" data-j="${j}"`, x.secs) +
+        `<button data-act="timer" data-j="${j}" ${x.done ? 'disabled' : ''}>${a.timer && a.timer.i === a.idx && a.timer.j === j ? 'Stop' : '▶'}</button>`
+      : numField('Reps', `data-set="reps" data-j="${j}"`, x.reps) + numField('Weight ' + unit(), `data-set="kg" data-j="${j}"`, toShow(x.kg))}
+    <button data-act="done" data-j="${j}" class="${x.done ? 'done' : ''}" aria-pressed="${x.done}" aria-label="Log set ${j + 1}">✓</button></div>`).join('')}
+  <div class="row"><button class="wide" data-act="addSet">+ Set</button><button class="wide" data-act="rmSet" ${item.sets.length > 1 ? '' : 'disabled'}>− Set</button></div></div>
+  <div class="card" id="timerCard" hidden><div class="dim" id="timerLabel"></div><div class="big" id="timerValue"></div></div>
+  <div class="row"><button data-act="prev" ${a.idx ? '' : 'disabled'}>Back</button>
+    <button class="grow pri" data-act="next" ${a.idx < a.items.length - 1 ? '' : 'disabled'}>Next exercise</button></div>
+  <button class="wide ${a.idx === a.items.length - 1 ? 'pri' : ''}" data-act="finish">Finish workout</button>
+  <div class="card" style="margin-top:12px"><div class="row"><select id="pick" aria-label="Exercise">${exOptions()}</select>
+    <button data-act="addLive">Add</button></div></div>
+  <button class="wide bad" data-act="discard">Discard workout</button>`;
+}
+
+function exercisesView() {
+  if (exDraft) {
+    const d = exDraft, timed = d.type === 'time';
+    const f = (label, key, val) => numField(label, `data-ex="${key}"`, val);
+    return `<h1>${d.id ? 'Edit' : 'New'} exercise</h1><div class="card">
+      ${field('Name', 'data-ex="name" maxlength="60"', d.name)}
+      <label>Tracked by<select data-ex="type"><option value="reps">Reps and weight</option><option value="time" ${timed ? 'selected' : ''}>Time</option></select></label>
+      <div class="row">${f('Sets', 'sets', d.sets)}${timed ? f('Seconds', 'secs', d.secs) : f('Reps', 'reps', d.reps) + f('Weight ' + unit(), 'kg', toShow(d.kg))}${f('Rest (s)', 'rest', d.rest)}</div>
+      </div><div class="row"><button class="grow pri" data-act="saveEx">Save exercise</button><button data-act="cancelEx">Cancel</button></div>`;
+  }
+  const list = [...S.exercises].sort((a, b) => a.name.localeCompare(b.name));
+  return `<h1>Exercises</h1><input data-filter placeholder="Search" value="${esc(filter)}">
+  <div style="margin-top:12px">${list.map(e => `<div class="card row" data-name="${esc(e.name.toLowerCase())}" ${e.name.toLowerCase().includes(filter) ? '' : 'hidden'}>
+    <div class="grow"><b>${esc(e.name)}</b><div class="dim">${e.sets} × ${e.type === 'time' ? clock(e.secs) : e.reps + ' @ ' + weightText(e.kg, unit())}</div></div>
+    <button data-act="editEx" data-id="${esc(e.id)}">Edit</button>
+    <button class="bad" data-act="delEx" data-id="${esc(e.id)}" aria-label="Delete">✕</button></div>`).join('')}</div>
+  <button class="wide pri" data-act="newEx">+ Create exercise</button>`;
+}
+
+function weightView() {
+  const log = S.bodyweight, pts = log.slice(0, 30).reverse().map(x => toShow(x.kg));
+  let chart = '';
+  if (pts.length > 1) {
+    const lo = Math.min(...pts), span = Math.max(...pts) - lo || 1;
+    chart = `<div class="card"><svg viewBox="0 0 300 100" preserveAspectRatio="none" role="img" aria-label="Body weight trend">
+      <polyline fill="none" stroke="var(--acc)" stroke-width="2" vector-effect="non-scaling-stroke"
+      points="${pts.map((p, i) => (i * 300 / (pts.length - 1)) + ',' + (95 - (p - lo) / span * 90)).join(' ')}"/></svg>
+      <div class="dim">Last ${pts.length} entries: ${lo} to ${Math.max(...pts)} ${unit()}</div></div>`;
+  }
+  return `<h1>Body weight</h1><div class="card"><div class="row">
+    <input id="bw" type="number" inputmode="decimal" step="any" placeholder="Weight in ${unit()}" aria-label="Body weight">
+    <button class="pri" data-act="addBW">Log</button></div></div>${chart}
+  ${log.map((x, i) => `<div class="card row"><div class="grow">${new Date(x.at).toLocaleDateString()}</div><b>${toShow(x.kg)} ${unit()}</b>
+    <button class="bad" data-act="delBW" data-i="${i}" aria-label="Delete">✕</button></div>`).join('')}`;
+}
+
+function historyView() {
+  return `<h1>History</h1>${S.history.map(h => {
+    const vol = h.items.reduce((t, i) => t + i.sets.reduce((u, x) => u + (i.type === 'time' ? 0 : x.reps * x.kg), 0), 0);
+    return `<div class="card"><div class="row"><div class="grow"><h2>${esc(h.name)}</h2>
+      <div class="dim">${new Date(h.startedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · ${clock((h.endedAt - h.startedAt) / 1000)} · volume ${Math.round(toShow(vol))} ${unit()}</div></div>
+      <button class="bad" data-act="delH" data-id="${esc(h.id)}" aria-label="Delete">✕</button></div>
+      ${h.items.map(i => `<p style="margin:8px 0 0"><b>${esc(i.name)}</b><br><span class="dim">${i.sets.map(x => esc(describeSet(i, x, unit()))).join(', ')}</span></p>`).join('')}</div>`;
+  }).join('') || '<p class="dim">Finished workouts show up here.</p>'}`;
+}
+
+function settingsView() {
+  const perm = typeof Notification === 'undefined' ? 'unavailable' : Notification.permission;
+  const check = (key, label) => `<div class="row" style="margin-top:12px"><input type="checkbox" id="${key}" data-setting="${key}" ${S.settings[key] ? 'checked' : ''}><label for="${key}" style="font-size:15px;color:var(--text)">${label}</label></div>`;
+  return `<h1>Settings</h1>
+  <div class="card"><h2>Install</h2>${installed || standalone() ? '<div class="dim">Installed.</div>' : `<div class="install">${installButton()}</div>`}</div>
+  <div class="card"><h2>Lock screen</h2><div class="dim">Notifications: ${perm}</div>
+    ${perm === 'default' ? '<button class="wide" data-act="notify">Allow notifications</button>' : ''}
+    ${perm === 'denied' ? '<div class="dim">Re-enable them in your phone’s settings for this app.</div>' : ''}
+    ${perm === 'granted' && !Notification.maxActions ? '<div class="dim">This browser shows the notification but no buttons. Try the media controls below.</div>' : ''}
+    ${check('autoLog', 'Lock screen “Next exercise” logs the remaining sets as planned')}
+    ${'mediaSession' in navigator ? check('media', 'Media controls (experimental, pauses your music): ⏮ logs a set, ⏭ goes to next exercise') : ''}</div>
+  <div class="card"><label>Weight unit<select data-setting="unit"><option ${unit() === 'lb' ? 'selected' : ''}>lb</option><option ${unit() === 'kg' ? 'selected' : ''}>kg</option></select></label></div>
+  <div class="card"><h2>Backup</h2><div class="dim">Data lives only on this phone. Export now and then.</div>
+    <button class="wide" data-act="export">Export backup</button>
+    <label class="wide" style="margin-top:8px">Restore from backup<input type="file" id="import" accept=".json,application/json"></label></div>`;
+}
+
+/* ---------- timers ---------- */
+function beep() {
+  navigator.vibrate?.([200, 100, 200]);
+}
+async function tick() {
+  const a = S?.active;
+  if (!a) return;
+  const now = Date.now();
+  const el = $('#elapsed');
+  if (el) el.textContent = clock((now - a.startedAt) / 1000);
+  const t = a.timer;
+  if (t && now >= t.end && !busy) {           // a timed set ran out
+    busy = true;
+    await commit(s => {
+      const c = s.active;
+      if (!c?.timer) return;
+      const item = c.items[c.timer.i], set = item?.sets[c.timer.j];
+      if (set) { set.done = true; c.restUntil = item.rest ? Date.now() + item.rest * 1000 : 0; }
+      c.timer = null;
+    });
+    busy = false; beep(); return;
+  }
+  const card = $('#timerCard');
+  if (!card) return;
+  const end = t ? t.end : a.restUntil;
+  const left = end ? Math.ceil((end - now) / 1000) : 0;
+  if (!t && a.restUntil && left <= 0 && !busy) {
+    busy = true; await commit(s => { if (s.active) s.active.restUntil = 0; }, false); busy = false;
+    card.hidden = true; beep(); return;
+  }
+  card.hidden = left <= 0;
+  if (left > 0) { $('#timerLabel').textContent = t ? 'Set timer' : 'Rest'; $('#timerValue').textContent = clock(left); }
+}
+setInterval(tick, 500);
+
+/* ---------- optional lock screen media controls (silent audio loop) ---------- */
+let audio = null;
+function silentWav() {
+  const rate = 8000, n = rate * 10, b = new DataView(new ArrayBuffer(44 + n));
+  const str = (o, t) => [...t].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); b.setUint32(4, 36 + n, true); str(8, 'WAVEfmt '); b.setUint32(16, 16, true);
+  b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, rate, true); b.setUint32(28, rate, true);
+  b.setUint16(32, 1, true); b.setUint16(34, 8, true); str(36, 'data'); b.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) b.setUint8(44 + i, 128);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function startMedia() {   // must be called directly from a tap
+  if (!S.settings.media || !('mediaSession' in navigator)) return;
+  if (!audio) { audio = new Audio(silentWav()); audio.loop = true; }
+  audio.play().catch(console.warn);
+}
+function updateMedia() {
+  if (!('mediaSession' in navigator)) return;
+  const a = S.active;
+  if (!a || !S.settings.media) { audio?.pause(); navigator.mediaSession.metadata = null; return; }
+  const item = a.items[a.idx], done = item.sets.filter(x => x.done).length;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: item.name, artist: `${done}/${item.sets.length} sets · exercise ${a.idx + 1}/${a.items.length}`,
+    album: a.name, artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
+  });
+}
+function mediaHandlers() {
+  if (!('mediaSession' in navigator)) return;
+  const set = (name, fn) => { try { navigator.mediaSession.setActionHandler(name, fn); } catch {} };
+  set('nexttrack', () => commit(s => nextExercise(s, true)));
+  set('previoustrack', () => commit(s => {
+    const a = s.active; if (!a) return;
+    const item = a.items[a.idx], x = item.sets.find(y => !y.done);
+    if (x) { x.done = true; a.restUntil = item.rest ? Date.now() + item.rest * 1000 : 0; }
+  }));
+}
+
+/* ---------- actions ---------- */
+function askNotify() {   // must be called directly from a tap
+  if (typeof Notification === 'undefined') return;
+  if (Notification.permission === 'default') Notification.requestPermission().then(() => { render(); syncLockScreen(); });
+  else syncLockScreen();
+}
+const blankEx = () => ({ name: '', type: 'reps', sets: 3, reps: 10, kg: 0, secs: 30, rest: 60 });
+const itemFrom = e => ({ exId: e.id, sets: e.sets, reps: e.reps, kg: e.kg, secs: e.secs, rest: e.rest });
+const picked = () => S.exercises.find(e => e.id === $('#pick').value);
+
+const actions = {
+  tab: ({ id }) => { tab = id; exDraft = null; render(); scrollTo(0, 0); },
+  newW: () => { draft = { name: '', items: [] }; render(); },
+  editW: ({ id }) => { draft = structuredClone(S.workouts.find(w => w.id === id)); render(); },
+  delW: ({ id }) => confirm('Delete this workout?') && commit(s => { s.workouts = s.workouts.filter(w => w.id !== id); }),
+  addItem: () => { const e = picked(); if (e) { draft.items.push(itemFrom(e)); render(); } },
+  rmItem: ({ i }) => { draft.items.splice(+i, 1); render(); },
+  up: ({ i }) => { const [x] = draft.items.splice(+i, 1); draft.items.splice(+i - 1, 0, x); render(); },
+  newExInline: () => { exDraft = { ...blankEx(), forWorkout: true }; tab = 'exercises'; render(); },
+  cancelW: () => { draft = null; render(); },
+  saveW: () => {
+    if (!draft.name.trim() || !draft.items.length) return alert('Give the workout a name and at least one exercise.');
+    const w = { ...draft, id: draft.id || uid(), name: draft.name.trim() };
+    draft = null;
+    return commit(s => { const i = s.workouts.findIndex(x => x.id === w.id); i < 0 ? s.workouts.push(w) : s.workouts[i] = w; });
+  },
+  start: ({ id }) => {
+    startMedia(); askNotify();
+    return commit(s => {
+      const w = s.workouts.find(x => x.id === id);
+      const items = w.items.map(p => makeItem(s, p)).filter(Boolean);
+      if (items.length && !s.active) s.active = { id: uid(), name: w.name, startedAt: Date.now(), idx: 0, items, restUntil: 0, timer: null };
+    });
+  },
+  notify: () => askNotify(),
+  done: ({ j }) => { startMedia(); return commit(s => {
+    const a = s.active; if (!a) return;
+    const item = a.items[a.idx], x = item.sets[j];
+    x.done = !x.done;
+    a.restUntil = x.done && item.rest ? Date.now() + item.rest * 1000 : 0;
+    if (a.timer?.i === a.idx && a.timer.j === +j) a.timer = null;
+  }); },
+  timer: ({ j }) => commit(s => {
+    const a = s.active; if (!a) return;
+    const item = a.items[a.idx], x = item.sets[j], t = a.timer;
+    if (t && t.i === a.idx && t.j === +j) {   // stopped early: record the time actually done
+      x.secs = Math.max(0, Math.round((Date.now() - t.start) / 1000)); x.done = true; a.timer = null;
+    } else if (x.secs > 0) { a.timer = { i: a.idx, j: +j, start: Date.now(), end: Date.now() + x.secs * 1000 }; a.restUntil = 0; }
+  }),
+  addSet: () => commit(s => { const l = s.active.items[s.active.idx].sets; l.push({ ...l[l.length - 1], done: false }); }),
+  rmSet: () => commit(s => { const l = s.active.items[s.active.idx].sets; if (l.length > 1) l.pop(); s.active.timer = null; }),
+  prev: () => commit(s => { if (s.active?.idx > 0) { s.active.idx--; s.active.restUntil = 0; } }),
+  next: () => { scrollTo(0, 0); return commit(s => nextExercise(s, false)); },
+  finish: async () => {
+    if (!confirm('Finish workout? Only checked sets are saved.')) return;
+    await commit(s => finishWorkout(s, false)); tab = 'history'; render();
+  },
+  discard: () => confirm('Discard this workout without saving?') && commit(s => { s.active = null; }),
+  addLive: () => { const e = picked(); if (e) return commit(s => { s.active.items.push(makeItem(s, itemFrom(e))); }); },
+  newEx: () => { exDraft = blankEx(); render(); },
+  editEx: ({ id }) => { exDraft = { ...S.exercises.find(e => e.id === id) }; render(); },
+  cancelEx: () => { if (exDraft.forWorkout) tab = 'workouts'; exDraft = null; render(); },
+  saveEx: () => {
+    const { forWorkout, ...e } = exDraft;
+    e.name = e.name.trim();
+    if (!e.name) return alert('Give the exercise a name.');
+    e.id = e.id || uid(); e.sets = Math.max(1, e.sets);
+    exDraft = null;
+    if (forWorkout) { draft.items.push(itemFrom(e)); tab = 'workouts'; }
+    return commit(s => { const i = s.exercises.findIndex(x => x.id === e.id); i < 0 ? s.exercises.push(e) : s.exercises[i] = e; });
+  },
+  delEx: ({ id }) => confirm('Delete this exercise? It is also removed from your workouts.') && commit(s => {
+    s.exercises = s.exercises.filter(e => e.id !== id);
+    s.workouts.forEach(w => { w.items = w.items.filter(i => i.exId !== id); });
+    s.workouts = s.workouts.filter(w => w.items.length);
+    if (draft) draft.items = draft.items.filter(i => i.exId !== id);
+  }),
+  addBW: () => { const kg = toKg($('#bw').value); if (kg) return commit(s => { s.bodyweight.unshift({ at: Date.now(), kg }); }); },
+  delBW: ({ i }) => confirm('Delete this entry?') && commit(s => { s.bodyweight.splice(+i, 1); }),
+  delH: ({ id }) => confirm('Delete this workout from history?') && commit(s => { s.history = s.history.filter(h => h.id !== id); }),
+  install: async () => {
+    if (!installEvt) { showHelp = !showHelp; return drawInstall(); }
+    const evt = installEvt;
+    installEvt = null;                       // each event can only be used once
+    await evt.prompt();
+    if ((await evt.userChoice).outcome === 'accepted') installed = true;
+    render();
+  },
+  export: () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' }));
+    a.download = 'lift-log-backup.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+};
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button[data-act]');
+  if (b) actions[b.dataset.act](b.dataset);
+});
+document.addEventListener('input', e => {
+  const t = e.target, d = t.dataset;
+  if (d.draft) {
+    if (d.draft === 'name') draft.name = t.value;
+    else draft.items[d.i][d.draft] = d.draft === 'kg' ? toKg(t.value) : num(t.value);
+  } else if (d.ex && d.ex !== 'type') {
+    exDraft[d.ex] = d.ex === 'name' ? t.value : d.ex === 'kg' ? toKg(t.value) : num(t.value);
+  } else if (d.set) {
+    // No redraw here, so the keyboard and the next tap are not disturbed.
+    const value = d.set === 'kg' ? toKg(t.value) : num(t.value), j = +d.j, idx = S.active.idx;
+    commit(s => {
+      const sets = s.active?.items[idx].sets; if (!sets) return;
+      sets.forEach((x, k) => { if (k === j || (k > j && !x.done)) x[d.set] = value; });
+    }, false).then(() => {
+      S.active?.items[idx].sets.forEach((x, k) => {
+        const el = $(`[data-set="${d.set}"][data-j="${k}"]`);
+        if (k > j && !x.done && el) el.value = t.value;
+      });
+    });
+  } else if ('filter' in d) {
+    filter = t.value.toLowerCase();
+    document.querySelectorAll('[data-name]').forEach(c => { c.hidden = !c.dataset.name.includes(filter); });
+  }
+});
+document.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.dataset.ex === 'type') { exDraft.type = t.value; render(); }
+  if (t.dataset.setting) {
+    const key = t.dataset.setting, value = t.type === 'checkbox' ? t.checked : t.value;
+    if (key === 'media' && value && S.active) { S.settings.media = true; startMedia(); }  // still inside the tap
+    await commit(s => { s.settings[key] = value; });
+  }
+  if (t.id === 'import' && t.files[0]) {
+    try {
+      const data = JSON.parse(await t.files[0].text());
+      if (!['exercises', 'workouts', 'history', 'bodyweight'].every(k => Array.isArray(data[k])) || !data.settings) throw 0;
+      if (confirm('Replace everything on this phone with this backup?')) await commit(s => Object.assign(s, data));
+    } catch { alert('That file is not a Lift Log backup.'); }
+  }
+});
+
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; showHelp = false; drawInstall(); });
+addEventListener('appinstalled', () => { installed = true; installEvt = null; render(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh().then(syncLockScreen); });
+
+(async () => {
+  try {
+    await refresh();
+    mediaHandlers();
+    navigator.storage?.persist?.();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', refresh);
+      await navigator.serviceWorker.register('sw.js');
+      reg = await navigator.serviceWorker.ready;
+      syncLockScreen();
+    }
+  } catch (err) {
+    console.error(err);
+    if (!S) $('#app').textContent = 'Could not open storage. Turn off private browsing and reload.';
+  }
+})();
+</script>
+</body>
+</html>
